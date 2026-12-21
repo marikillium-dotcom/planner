@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>Planner</title>
+<link rel="manifest" href="manifest.webmanifest"><link rel="icon" href="icon-192.png"><meta name="theme-color" content="#101418">
+<style>body{background:#101418;color:#e8e8e8;font:17px/1.5 system-ui;padding:30px;max-width:420px;margin:auto}input,button{font:inherit;padding:10px 12px;border-radius:9px;border:1px solid #39424e;background:#1a2027;color:inherit}button{background:#2f6fed;border:0;color:#fff}</style></head><body><p id="say">Opening…</p>
+<script>
+// App shell only. No data, passwords or site address are stored in this repository.
+function appShim() {
+  const URL_ = window.__SITE__;
+  const KEEP = ['readInbox', 'readNotes', 'getBook', 'getTranslation', 'listFiles', 'fetchCalendar', 'myMeetings', 'plannerNotes', 'plannerTasks', 'getFile', 'coachStatus', 'getVoice'];
+  let dbP;
+  const db = () => dbP || (dbP = new Promise((ok, no) => { const r = indexedDB.open('plannerApp', 1); r.onupgradeneeded = () => r.result.createObjectStore('kv'); r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); }));
+  const kv = async (mode, k, v) => { const d = await db(); return new Promise((ok, no) => { const t = d.transaction('kv', mode === 'get' ? 'readonly' : 'readwrite'), s = t.objectStore('kv'), r = mode === 'get' ? s.get(k) : mode === 'del' ? s.delete(k) : s.put(v, k); t.oncomplete = () => ok(r.result); t.onerror = t.onabort = () => no(t.error); }); };
+  const netErr = () => Object.assign(new Error('No internet connection. This needs the internet.'), { net: true });
+  async function call(fn, args, ms) {
+    if (!navigator.onLine) throw netErr();
+    const c = new AbortController(), tm = ms && setTimeout(() => c.abort(), ms); let j;
+    try { j = JSON.parse(await (await fetch(URL_, { method: 'POST', body: JSON.stringify({ app: 1, fn, args }), signal: c.signal })).text()); }
+    catch (e) { throw netErr(); } finally { clearTimeout(tm); }
+    if (!j.ok) throw new Error(j.error || 'Something went wrong');
+    return j.r;
+  }
+  // three-way merge: b = last copy both sides knew, m = this device, t = the other side. Nothing added on either side is lost.
+  const S = JSON.stringify, eq = (a, b) => S(a) === S(b), isO = x => x && typeof x === 'object' && !Array.isArray(x);
+  function merge(b, m, t) {
+    if (eq(m, b)) return t; if (eq(t, b) || eq(m, t)) return m;
+    if (m === undefined) return t; if (t === undefined) return m;
+    if (isO(m) && isO(t)) { const B = isO(b) ? b : {}, o = {}; for (const k of new Set([...Object.keys(t), ...Object.keys(m)])) { const v = merge(B[k], m[k], t[k]); if (v !== undefined) o[k] = v; } return o; }
+    if (Array.isArray(m) && Array.isArray(t)) {
+      const B = Array.isArray(b) ? b : [], all = [...B, ...m, ...t], ids = all.every(x => isO(x) && x.id != null) && [B, m, t].every(L => new Set(L.map(x => x.id)).size === L.length);
+      if (ids) { const f = (L, id) => L.find(x => x.id === id), out = []; for (const id of new Set([...t, ...m].map(x => x.id))) { const v = merge(f(B, id), f(m, id), f(t, id)); if (v !== undefined) out.push(v); } return out; }
+      const has = L => { const s = new Set(L.map(S)); return x => s.has(S(x)); }, inB = has(B), inM = has(m), inT = has(t);
+      return [...t.filter(x => !(inB(x) && !inM(x))), ...m.filter(x => !inB(x) && !inT(x))];
+    }
+    return m;
+  }
+  const P = s => JSON.parse(s || '{}');
+  let last = null, dirty = false;
+  const put = async s => { await kv('put', 'data', s); last = s.local; dirty = !!s.dirty; pill(); };
+  async function push(s, token) {
+    let changed = false;
+    for (let i = 0; i < 4; i++) {
+      const r = await call('saveData', [token, s.local, s.ver], 45000);
+      if (!r.conflict) { const o = P(s.local); o._ver = s.ver = r.ver; s.local = s.base = S(o); s.dirty = 0; await put(s); return changed; }
+      const t = P(r.json), m = merge(P(s.base), P(s.local), t); s.bak = s.local; s.base = r.json; s.ver = m._ver = t._ver || 0; s.local = S(m); changed = true; await put(s);
+    }
+    throw new Error('Could not sync just now');
+  }
+  async function loadData(token) {
+    const s = await kv('get', 'data');
+    try {
+      if (s && s.dirty) { await push(s, token); return { json: s.local, fileUrl: s.url || '' }; }
+      const r = await call('loadData', [token], s ? 20000 : 90000);
+      await put({ base: r.json, local: r.json, ver: P(r.json)._ver || 0, url: r.fileUrl, dirty: 0, bak: s && s.bak });
+      return r;
+    } catch (e) { if (!e.net || !s) throw e; last = s.local; dirty = !!s.dirty; pill(); return { json: s.local, fileUrl: s.url || '' }; }
+  }
+  async function saveData(token, json) {
+    const s = (await kv('get', 'data')) || { base: '{}', ver: 0 }; let changed = false;
+    if (last !== null && s.local !== undefined && s.local !== last) { const m = merge(P(last), P(json), P(s.local)); m._ver = s.ver; json = S(m); changed = true; }
+    s.local = json; s.dirty = 1; await put(s);
+    try { changed = await push(s, token) || changed; } catch (e) { if (!e.net) throw e; }
+    return changed ? { conflict: true, json: s.local } : { ver: s.ver };
+  }
+  let q = Promise.resolve();
+  const inLine = f => { const g = () => navigator.locks ? navigator.locks.request('plannerData', f) : f(); const p = q.then(g, g); q = p.catch(() => {}); return p; };
+  async function run(fn, args) {
+    if (fn === 'loadData') return inLine(() => loadData(...args));
+    if (fn === 'saveData') return inLine(() => saveData(...args));
+    if (fn === 'logout') { const r = await call(fn, args); await inLine(async () => { const s = await kv('get', 'data'); if (s && !s.dirty) { await kv('del', 'data'); last = null; } }); return r; }
+    const key = KEEP.includes(fn) && 'c:' + fn + S(args.slice(1));
+    try { const r = await call(fn, args); if (key) { const t = S(r); if (t && t.length < (fn === 'getFile' ? 4e5 : 2e7)) kv('put', key, r).catch(() => {}); } return r; }
+    catch (e) { if (e.net && key) { const r = await kv('get', key).catch(() => {}); if (r !== undefined) return r; } throw e; }
+  }
+  const runner = (ok, no) => new Proxy({}, { get: (_, k) => k === 'withSuccessHandler' ? f => runner(f, no) : k === 'withFailureHandler' ? f => runner(ok, f) : (...a) => { run(k, a).then(r => ok && ok(r), e => no && no(e)); } });
+  window.google = { script: { run: runner() } };
+  window.__APP__ = { merge, waiting: () => dirty };
+  let el;
+  function pill() {
+    if (!document.body) return;
+    if (!el) { el = document.createElement('div'); el.id = 'offPill'; el.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:50;padding:5px 10px;border-radius:9px;background:#3a2f12;color:#ffdf9a;font:13px system-ui;pointer-events:none'; }
+    if (!el.isConnected) document.body.appendChild(el);
+    el.textContent = !navigator.onLine ? (dirty ? 'Offline. Changes are saved here and will sync later.' : 'Offline') : 'Syncing your changes…'; el.hidden = navigator.onLine && !dirty; el.style.display = el.hidden ? 'none' : '';
+  }
+  const retry = () => { pill(); if (dirty && navigator.onLine) try { if (online && !pending) save(); } catch (e) {} };
+  addEventListener('online', retry); addEventListener('offline', pill); setInterval(retry, 30000); addEventListener('DOMContentLoaded', pill);
+  // fetch a newer copy of the page for next time
+  const fresh = async () => { try { const t = localStorage.getItem('hubToken'); if (!t) return; const h = (await kv('get', 'page') || {}).h || window.__PAGEH__, r = await call('getAppPage', [t, h]); if (r) await kv('put', 'page', r); } catch (e) {} };
+  setTimeout(fresh, 15000); setInterval(fresh, 6 * 36e5);
+  if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+}
+(async () => {
+  const say = t => { document.getElementById('say').textContent = t; };
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+  // the site's address arrives once, after the # in the link, and stays on this device
+  const m = /^#([\w-]{40,120})$/.exec(location.hash);
+  if (m) { localStorage.setItem('site', 'https://script.google.com/macros/s/' + m[1] + '/exec'); history.replaceState(null, '', location.pathname); }
+  const site = localStorage.getItem('site');
+  if (!site) return say('Open this app once from your full setup link.');
+  const open = () => new Promise((ok, no) => { const r = indexedDB.open('plannerApp', 1); r.onupgradeneeded = () => r.result.createObjectStore('kv'); r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
+  const get = async () => { const d = await open(); try { return await new Promise((ok, no) => { const r = d.transaction('kv').objectStore('kv').get('page'); r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); }); } finally { d.close(); } };
+  const put = async v => { const d = await open(); try { await new Promise((ok, no) => { const t = d.transaction('kv', 'readwrite'); t.objectStore('kv').put(v, 'page'); t.oncomplete = ok; t.onerror = () => no(t.error); }); } finally { d.close(); } };
+  const call = async (fn, args) => { let j; try { j = await (await fetch(site, { method: 'POST', body: JSON.stringify({ app: 1, fn, args }) })).json(); } catch (e) { throw new Error('Could not connect. The first time needs the internet.'); } if (!j.ok) throw new Error(j.error); return j.r; };
+  const show = p => {
+    const inj = '<link rel="manifest" href="manifest.webmanifest"><link rel="icon" href="icon-192.png"><script>window.__SITE__=' + JSON.stringify(site) + ';window.__PAGEH__=' + JSON.stringify(p.h) + ';(' + appShim + ')()</' + 'script>';
+    const html = p.html.replace('<head>', () => '<head>' + inj);
+    document.open(); document.write(html); document.close();
+  };
+  const p = await get().catch(() => null); if (p && p.html) return show(p);
+  const first = async () => { say('Getting your site. This happens once…'); const n = await call('getAppPage', [localStorage.getItem('hubToken'), '']); await put(n); show(n); };
+  const ask = msg => {
+    say(msg || 'Enter your site password.');
+    const f = document.createElement('form'); f.innerHTML = '<input type="password" id="pw" autocomplete="current-password" autofocus> <button>Open</button>';
+    f.onsubmit = async e => { e.preventDefault(); const v = f.querySelector('input').value; f.remove(); say('Checking…'); try { localStorage.setItem('hubToken', await call('login', [v])); await first(); } catch (x) { ask(x.message); } };
+    document.body.append(f);
+  };
+  if (localStorage.getItem('hubToken')) first().catch(x => ask(/LOGIN/.test(x.message) ? '' : x.message)); else ask();
+})();
+</script></body></html>
