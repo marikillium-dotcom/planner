@@ -97,7 +97,7 @@ function appShim(appBox, BACKUP) {
   }
   const runner = (ok, no) => new Proxy({}, { get: (_, k) => k === 'withSuccessHandler' ? f => runner(f, no) : k === 'withFailureHandler' ? f => runner(ok, f) : (...a) => { run(k, a).then(r => ok && ok(r), e => no && no(e)); } });
   window.google = { script: { run: runner() } };
-  window.__APP__ = { merge, waiting: () => dirty };
+  window.__APP__ = { merge, waiting: () => dirty, push: { get: () => kv('get', 'push'), set: v => v ? kv('put', 'push', v) : kv('del', 'push') } };
   let el;
   function pill() {
     if (!document.body) return;
